@@ -49,7 +49,7 @@ The probe prints the parsed `RateLimitSnapshot` JSON or a clear error.
 
 ```sh
 ./scripts/create-app-bundle.sh
-open ".build/Codex Limits.app"
+open ".build/development.noindex/Codex Limits.app"
 ```
 
 The menu bar app refreshes on launch, every 5 minutes, and whenever you click Refresh.
@@ -73,7 +73,9 @@ System Settings -> General -> Login Items -> Add Codex Limits.app
 ./scripts/package-local.sh
 ```
 
-This creates `dist/Codex Limits.app` and `dist/Codex Limits.zip`, adds a local icon, and signs the app ad hoc for local use.
+This creates `dist/Codex Limits.zip`, adds a local icon, and signs the app ad hoc for local use. The temporary app bundle is removed after packaging so release builds do not accumulate in the macOS launcher.
+
+Keep only the installed copy in `/Applications`. Store rollback builds as ZIP archives outside Applications, not renamed `.app` bundles. Extract releases into a temporary location, replace the installed app after quitting it, and remove the extracted copy afterward.
 
 ## Publish A GitHub Release
 

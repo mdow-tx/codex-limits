@@ -3,7 +3,10 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST="$ROOT/dist"
-APP_DIR="$DIST/Codex Limits.app"
+mkdir -p "$ROOT/.build/packaging.noindex"
+STAGING="$(mktemp -d "$ROOT/.build/packaging.noindex/release.XXXXXX")"
+trap 'rm -rf "$STAGING"' EXIT
+APP_DIR="$STAGING/Codex Limits.app"
 CONTENTS="$APP_DIR/Contents"
 MACOS="$CONTENTS/MacOS"
 RESOURCES="$CONTENTS/Resources"
@@ -14,10 +17,11 @@ export CLANG_MODULE_CACHE_PATH="$ROOT/.build/ModuleCache"
 export SWIFTPM_CACHE_PATH="$ROOT/.build/SwiftPMCache"
 export XDG_CACHE_HOME="$ROOT/.build/XDGCache"
 
+cd "$ROOT"
 swift build -c release --disable-sandbox
 
 rm -rf "$APP_DIR" "$ZIP"
-mkdir -p "$MACOS" "$RESOURCES"
+mkdir -p "$MACOS" "$RESOURCES" "$DIST"
 cp "$ROOT/.build/release/Codex Limits" "$MACOS/Codex Limits"
 cp "$ROOT/Sources/CodexLimitsApp/Info.plist" "$CONTENTS/Info.plist"
 
@@ -96,5 +100,4 @@ xattr -d "com.apple.fileprovider.fpfs#P" "$APP_DIR" 2>/dev/null || true
 codesign --force --deep --sign - "$APP_DIR"
 COPYFILE_DISABLE=1 ditto -c -k --norsrc --noextattr --keepParent "$APP_DIR" "$ZIP"
 
-echo "$APP_DIR"
 echo "$ZIP"

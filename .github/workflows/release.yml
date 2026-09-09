@@ -36,6 +36,9 @@ jobs:
       - name: Package app
         run: ./scripts/package-local.sh
 
+      - name: Verify package and staging cleanup
+        run: bash scripts/verify-package.sh
+
       - name: Rename release asset
         run: |
           cp "dist/Codex Limits.zip" "dist/Codex-Limits-${{ steps.version.outputs.tag }}.zip"
