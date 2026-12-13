@@ -78,6 +78,7 @@ final class MenuBarModel: ObservableObject {
                 await self?.refresh()
             }
         }
+        timer?.tolerance = min(15, TimeInterval(refreshInterval.rawValue) * 0.1)
     }
 
     func refresh() async {

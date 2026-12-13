@@ -52,7 +52,9 @@ The probe prints the parsed `RateLimitSnapshot` JSON or a clear error.
 open ".build/development.noindex/Codex Limits.app"
 ```
 
-The menu bar app refreshes on launch, every 5 minutes, and whenever you click Refresh.
+The menu bar app refreshes on launch, every 5 minutes by default, and whenever you click Refresh. Scheduled refreshes allow macOS up to 15 seconds of timer flexibility to reduce wakeups.
+
+The app and probe honor an absolute `CODEX_HOME` in their launch environment. A custom home uses its own Keychain lookup, auth.json, snapshot and trend history, and skips the shared desktop cache. Launching from Finder normally uses the default `~/.codex`. This utility does not parse Codex configuration or access memory-only sessions.
 
 To launch Codex Limits automatically, add it in System Settings:
 

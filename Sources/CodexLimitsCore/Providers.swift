@@ -3,6 +3,36 @@ import CryptoKit
 import Foundation
 import Security
 
+struct CodexProfile: Sendable {
+    static let current = CodexProfile(
+        override: ProcessInfo.processInfo.environment["CODEX_HOME"],
+        home: FileManager.default.homeDirectoryForCurrentUser
+    )
+
+    let directory: URL
+    let cacheDirectory: URL
+    let usesDesktopCache: Bool
+
+    init(override: String?, home: URL) {
+        let standard = home.appendingPathComponent(".codex", isDirectory: true)
+        let selected = override.flatMap { $0.hasPrefix("/") ? URL(fileURLWithPath: $0, isDirectory: true) : nil } ?? standard
+        directory = selected.standardizedFileURL.resolvingSymlinksInPath()
+        usesDesktopCache = directory.path == standard.standardizedFileURL.resolvingSymlinksInPath().path
+        let base = home.appendingPathComponent("Library/Application Support/Codex Limits", isDirectory: true)
+        if usesDesktopCache {
+            cacheDirectory = base
+        } else {
+            let id = SHA256.hash(data: Data(directory.path.utf8)).map { String(format: "%02x", $0) }.joined()
+            cacheDirectory = base.appendingPathComponent(id, isDirectory: true)
+        }
+    }
+
+    var providers: [CodexUsageProvider] {
+        let live = CodexStructuredProvider(codexHome: directory)
+        return usesDesktopCache ? [live, CodexCachedStateProvider()] : [live]
+    }
+}
+
 public protocol CodexUsageProvider: Sendable {
     var name: String { get }
     func fetchSnapshot() async throws -> RateLimitSnapshot
@@ -13,10 +43,7 @@ public struct ProviderChain: Sendable {
     public let store: SnapshotStore
 
     public init(providers: [CodexUsageProvider]? = nil, store: SnapshotStore = SnapshotStore()) {
-        self.providers = providers ?? [
-            CodexStructuredProvider(),
-            CodexCachedStateProvider()
-        ]
+        self.providers = providers ?? CodexProfile.current.providers
         self.store = store
     }
 
@@ -64,11 +91,10 @@ public struct CodexStructuredProvider: CodexUsageProvider {
     public let endpoint: URL
 
     public init(
-        codexHome: URL = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent(".codex", isDirectory: true),
+        codexHome: URL? = nil,
         endpoint: URL = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
     ) {
-        self.codexHome = codexHome
+        self.codexHome = codexHome ?? CodexProfile.current.directory
         self.endpoint = endpoint
     }
 
@@ -87,7 +113,7 @@ public struct CodexStructuredProvider: CodexUsageProvider {
             request.setValue(accountID, forHTTPHeaderField: "ChatGPT-Account-ID")
         }
 
-        let (data, response) = try await usageSession.data(for: request)
+        let (data, response) = try await Self.sharedSession.data(for: request)
         guard let http = response as? HTTPURLResponse else {
             throw CodexUsageError.unavailable("Codex usage endpoint returned a non-HTTP response.")
         }
@@ -101,15 +127,26 @@ public struct CodexStructuredProvider: CodexUsageProvider {
         )
     }
 
-    private static let sharedSession: URLSession = {
+    static let sharedSession: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.urlCredentialStorage = nil
+        configuration.urlCache = nil
         configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
         configuration.timeoutIntervalForRequest = 15
         configuration.timeoutIntervalForResource = 20
-        return URLSession(configuration: configuration)
+        return URLSession(configuration: configuration, delegate: NoRedirects(), delegateQueue: nil)
     }()
 
-    private var usageSession: URLSession { Self.sharedSession }
+    private final class NoRedirects: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
 }
 
 struct CodexAuth: Decodable {
@@ -134,7 +171,7 @@ struct CodexAuth: Decodable {
             let data = try Data(contentsOf: url)
             return try JSONDecoder().decode(Self.self, from: data)
         } catch {
-            throw CodexUsageError.unavailable("Could not read Codex auth at \(url.path): \(error.localizedDescription)")
+            throw CodexUsageError.unavailable("Could not read Codex auth.json. Check your Codex sign-in and CODEX_HOME.")
         }
     }
 
@@ -220,11 +257,9 @@ public struct CodexCachedStateProvider: CodexUsageProvider {
 
     public func fetchSnapshot() async throws -> RateLimitSnapshot {
         let files = Self.candidateFiles(roots: roots)
-        var newest: RateLimitSnapshot?
         var remainingBudget = 20_000_000
-        for url in files.prefix(100) {
-            guard let values = try? url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]),
-                  let size = values.fileSize, size > 0, size <= remainingBudget else { continue }
+        for (url, size, modified) in files.prefix(100) {
+            guard size <= remainingBudget else { continue }
             remainingBudget -= size
             guard let handle = try? FileHandle(forReadingFrom: url) else { continue }
             let data = try? handle.read(upToCount: size + 1)
@@ -234,40 +269,37 @@ public struct CodexCachedStateProvider: CodexUsageProvider {
                 if var snapshot = try? UsagePayloadParser.parse(
                     data: candidate,
                     sourceStatus: .cachedStructured,
-                    sourceDescription: "Parsed cached Codex state from \(url.path)"
+                    sourceDescription: "Parsed cached Codex state"
                 ) {
                     // File modification is only an upper bound on payload freshness.
-                    snapshot.lastUpdated = min(values.contentModificationDate ?? .distantPast, Date())
-                    if newest == nil || snapshot.lastUpdated > newest!.lastUpdated {
-                        newest = snapshot
-                    }
-                    break
+                    snapshot.lastUpdated = min(modified, Date())
+                    return snapshot
                 }
             }
         }
-        if let newest { return newest }
         throw CodexUsageError.unavailable("No cached structured usage payload found in Codex storage.")
     }
 
-    private static func candidateFiles(roots: [URL]) -> [URL] {
-        var files: [URL] = []
+    private typealias Candidate = (url: URL, size: Int, modified: Date)
+
+    private static func candidateFiles(roots: [URL]) -> [Candidate] {
+        var files: [Candidate] = []
+        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey]
         for root in roots {
             guard let enumerator = FileManager.default.enumerator(
                 at: root,
-                includingPropertiesForKeys: [.isRegularFileKey, .contentModificationDateKey, .fileSizeKey],
+                includingPropertiesForKeys: Array(keys),
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
             for case let url as URL in enumerator {
-                guard (try? url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true else { continue }
-                files.append(url)
+                guard let values = try? url.resourceValues(forKeys: keys),
+                      values.isRegularFile == true, let size = values.fileSize, size > 0 else { continue }
+                files.append((url, size, values.contentModificationDate ?? .distantPast))
             }
         }
-        return files.sorted {
-            let left = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            let right = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
-            return left > right
-        }
+        files.sort { $0.modified > $1.modified }
+        return files
     }
 }
 

@@ -7,9 +7,7 @@ public struct SnapshotStore: Sendable {
         if let fileURL {
             self.fileURL = fileURL
         } else {
-            let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-            self.fileURL = base
-                .appendingPathComponent("Codex Limits", isDirectory: true)
+            self.fileURL = CodexProfile.current.cacheDirectory
                 .appendingPathComponent("snapshot.json")
         }
     }
